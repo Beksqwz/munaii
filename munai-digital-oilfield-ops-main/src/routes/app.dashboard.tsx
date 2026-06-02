@@ -1,9 +1,14 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useSession } from "@/lib/session";
-import { Droplets, AlertTriangle, FileText, TrendingUp, Sparkles, Mic, Plus, Users, ShieldCheck, BarChart3, Loader2 } from "lucide-react";
+import { Droplets, AlertTriangle, FileText, TrendingUp, Sparkles, Mic, Plus, Users, ShieldCheck, BarChart3 } from "lucide-react";
+import { PageSkeleton } from "@/components/page-skeleton";
+import { StaleDataHint } from "@/components/stale-data-hint";
+import { useNetworkStatus } from "@/lib/network-status";
+import { pollIntervalMs } from "@/lib/query-client";
 import { Button } from "@/components/ui/button";
 import { LineChart, Line, XAxis, YAxis, ResponsiveContainer, Tooltip, BarChart, Bar, CartesianGrid } from "recharts";
 import { StatusBadge } from "@/components/status-badge";
+import { AiScoreBadge } from "@/components/ai-score-badge";
 import { useQuery } from "@tanstack/react-query";
 import { dashboardApi, reportsApi, notificationsApi } from "@/lib/api";
 import { formatDistanceToNow } from "date-fns";
@@ -16,23 +21,24 @@ export const Route = createFileRoute("/app/dashboard")({
 
 function Dashboard() {
   const { role, user } = useSession();
+  const { slow } = useNetworkStatus();
 
-  const { data: stats, isLoading: statsLoading } = useQuery({
+  const { data: stats, isLoading: statsLoading, isFetching: statsFetching } = useQuery({
     queryKey: ["dashboard-stats"],
     queryFn: dashboardApi.stats,
-    refetchInterval: 60000,
+    refetchInterval: pollIntervalMs(60_000, slow),
   });
 
   const { data: reports = [] } = useQuery({
     queryKey: ["reports"],
     queryFn: () => reportsApi.list(),
-    refetchInterval: 30000,
+    refetchInterval: pollIntervalMs(30_000, slow),
   });
 
   const { data: notifications = [] } = useQuery({
     queryKey: ["notifications"],
     queryFn: notificationsApi.list,
-    refetchInterval: 30000,
+    refetchInterval: pollIntervalMs(30_000, slow),
   });
 
   const activeWells = stats?.active_wells ?? 0;
@@ -43,16 +49,13 @@ function Dashboard() {
   const wellStatuses = stats?.well_statuses ?? [];
   const totalProduction = stats?.total_production ?? 0;
 
-  if (statsLoading) {
-    return (
-      <div className="flex items-center justify-center h-64">
-        <Loader2 className="h-8 w-8 animate-spin text-primary" />
-      </div>
-    );
+  if (statsLoading && !stats) {
+    return <PageSkeleton variant="dashboard" />;
   }
 
   return (
     <div className="p-4 md:p-8 max-w-7xl mx-auto space-y-6">
+      <StaleDataHint show={statsFetching && !!stats} />
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <div className="text-sm text-muted-foreground">Здравствуйте, {user.name.split(" ")[0]} 👋</div>
@@ -74,6 +77,27 @@ function Dashboard() {
             <Button size="lg" className="h-12 px-6 gap-2"><ShieldCheck className="h-5 w-5" /> Согласовать</Button>
           </Link>
         )}
+      </div>
+
+      {/* О проекте — кратко на главной панели */}
+      <div className="rounded-2xl border border-primary/20 bg-gradient-to-br from-primary/5 to-card p-6 md:p-8">
+        <h2 className="text-xl md:text-2xl font-bold">MUNAI — цифровой промысел</h2>
+        <p className="mt-2 text-muted-foreground max-w-3xl leading-relaxed">
+          Платформа для операторов и руководителей нефтедобычи: GIS-карта скважин, AI-отчёты с
+          оценкой 0–100, согласования и обучение. Помогаем компаниям Мангистау сократить бумагу и
+          ошибки в суточных замерах.
+        </p>
+        <div className="mt-4 flex flex-wrap gap-3 text-sm">
+          <span className="px-3 py-1.5 rounded-full bg-card border border-border">
+            Цель: цифровизация месторождения
+          </span>
+          <span className="px-3 py-1.5 rounded-full bg-card border border-border">
+            Оценка MVP: $120K–$250K
+          </span>
+          <Link to="/app/training" className="px-3 py-1.5 rounded-full bg-primary text-primary-foreground font-medium hover:opacity-90">
+            Пройти обучение →
+          </Link>
+        </div>
       </div>
 
       {/* Stat cards */}
@@ -155,8 +179,13 @@ function Dashboard() {
                   </div>
                 </div>
                 <StatusBadge status={r.status} />
-                <div className="hidden md:flex items-center gap-1 text-xs text-muted-foreground">
-                  <Sparkles className="h-3.5 w-3.5 text-primary" /> AI {r.ai_score}
+                <div className="hidden md:block">
+                  <AiScoreBadge
+                    aiScore={r.ai_score}
+                    aiConfidence={r.ai_confidence}
+                    aiGenerated={r.ai_generated}
+                    compact
+                  />
                 </div>
               </div>
             ))}

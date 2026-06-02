@@ -15,7 +15,13 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { wellsApi, reportsApi } from "@/lib/api";
+import { wellsApi, reportsApi, aiApi } from "@/lib/api";
+import { useVoiceRecorder } from "@/hooks/use-voice-recorder";
+import { useSession } from "@/lib/session";
+import { useFeatureHelp } from "@/hooks/use-feature-help";
+import { FeatureHelpDialog, FeatureHelpButton } from "@/components/feature-help-dialog";
+import { compressFilesForUpload } from "@/lib/compress-image";
+import { useNetworkStatus } from "@/lib/network-status";
 import {
   Select,
   SelectContent,
@@ -32,8 +38,14 @@ export const Route = createFileRoute("/app/reports/new")({
 function NewReportPage() {
   const nav = useNavigate();
   const qc = useQueryClient();
-  const [tab, setTab] = useState<"voice" | "manual">("manual");
-  const [listening, setListening] = useState(false);
+  const { role } = useSession();
+  const [tab, setTab] = useState<"voice" | "manual" | "ai">("manual");
+  const aiHelp = useFeatureHelp("reports.new.ai", role, tab === "ai");
+  const voiceHelp = useFeatureHelp("reports.new.voice", role, tab === "voice");
+  const manualHelp = useFeatureHelp("reports.new.manual", role, tab === "manual");
+  const { offline } = useNetworkStatus();
+  const [transcript, setTranscript] = useState("");
+  const voice = useVoiceRecorder();
   const [wellId, setWellId] = useState("");
   const [temperature, setTemperature] = useState("");
   const [production, setProduction] = useState("");
@@ -57,6 +69,23 @@ function NewReportPage() {
     setWellId(storedWellId);
     localStorage.removeItem("munai_prefill_well_id");
   }, [wells]);
+
+  const generateAiReport = useMutation({
+    mutationFn: () => {
+      if (!wellId) throw new Error("Выберите скважину");
+      return reportsApi.generateAi({ well_id: wellId, note: comment.trim() || undefined });
+    },
+    onSuccess: (report) => {
+      qc.invalidateQueries({ queryKey: ["reports"] });
+      qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+      qc.invalidateQueries({ queryKey: ["notifications"] });
+      toast.success(
+        `AI-отчёт создан. Качество: ${report.ai_score}/100 · AI-оценка: ${report.ai_confidence}/100`,
+      );
+      nav({ to: "/app/reports" });
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
 
   const createReport = useMutation({
     mutationFn: async (body: Parameters<typeof reportsApi.create>[0]) => {
@@ -87,6 +116,10 @@ function NewReportPage() {
 
   const handleSubmit = (ev: React.FormEvent) => {
     ev.preventDefault();
+    if (offline) {
+      toast.error("Нет интернета. Подключитесь к сети для отправки отчёта.");
+      return;
+    }
     const errs = validate();
     setErrors(errs);
     if (Object.keys(errs).length > 0) return;
@@ -103,22 +136,48 @@ function NewReportPage() {
     });
   };
 
-  const handleVoice = () => {
-    setListening((v) => !v);
-    if (!listening) {
-      toast.info("Запись началась...");
+  const handleVoice = async () => {
+    if (!voice.recording) {
+      try {
+        await voice.start();
+        toast.info("Говорите… Нажмите снова, когда закончите.");
+      } catch (e: unknown) {
+        toast.error(e instanceof Error ? e.message : "Не удалось включить микрофон");
+      }
       return;
     }
-    toast.success("AI распознал параметры. Проверьте форму и отправьте.");
-    setTab("manual");
-    if (wells.length > 0) setWellId(wells[0].id);
-    setTemperature("78");
-    setProduction("42");
-    setTubingIn("120");
-    setTubingOut("45");
-    setAnnulus("8");
-    setPumpStrokes("6");
-    setListening(false);
+
+    voice.setProcessing(true);
+    try {
+      const blob = await voice.stop();
+      toast.info("OpenAI Whisper распознаёт речь…");
+      const text = await aiApi.transcribe(blob);
+      setTranscript(text);
+      toast.info("AI извлекает параметры из текста…");
+      const parsed = await aiApi.parseVoice(text, wells);
+
+      if (parsed.well_code) {
+        const match = wells.find((w) => w.code === parsed.well_code);
+        if (match) setWellId(match.id);
+      } else if (wells.length === 1) {
+        setWellId(wells[0].id);
+      }
+
+      if (parsed.temperature != null) setTemperature(String(parsed.temperature));
+      if (parsed.production24h != null) setProduction(String(parsed.production24h));
+      if (parsed.tubing_internal_p != null) setTubingIn(String(parsed.tubing_internal_p));
+      if (parsed.tubing_external_p != null) setTubingOut(String(parsed.tubing_external_p));
+      if (parsed.annulus_p != null) setAnnulus(String(parsed.annulus_p));
+      if (parsed.pump_strokes != null) setPumpStrokes(String(parsed.pump_strokes));
+      if (parsed.comment) setComment(parsed.comment);
+
+      setTab("manual");
+      toast.success("Голос распознан. Проверьте поля и отправьте отчёт.");
+    } catch (e: unknown) {
+      toast.error(e instanceof Error ? e.message : "Ошибка голосового ввода");
+    } finally {
+      voice.setProcessing(false);
+    }
   };
 
   const pickFiles = (accept: string) => {
@@ -126,16 +185,22 @@ function NewReportPage() {
     fileInputRef.current?.click();
   };
 
-  const handleFileChange = (ev: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (ev: React.ChangeEvent<HTMLInputElement>) => {
     const selected = Array.from(ev.target.files ?? []);
+    ev.target.value = "";
+    if (!selected.length) return;
+    const processed = await compressFilesForUpload(selected);
+    const savedBytes = selected.reduce((s, f, i) => s + Math.max(0, f.size - (processed[i]?.size ?? f.size)), 0);
+    if (savedBytes > 50_000) {
+      toast.info("Фото сжаты для более быстрой загрузки");
+    }
     setFiles((current) => {
-      const all = [...current, ...selected];
+      const all = [...current, ...processed];
       const unique = new Map(
         all.map((file) => [`${file.name}-${file.size}-${file.lastModified}`, file]),
       );
       return Array.from(unique.values());
     });
-    ev.target.value = "";
   };
 
   return (
@@ -146,14 +211,55 @@ function NewReportPage() {
       >
         <ChevronLeft className="h-4 w-4" /> К отчётам
       </button>
-      <div>
-        <h1 className="text-3xl md:text-4xl font-bold">Новый отчёт</h1>
-        <p className="text-sm text-muted-foreground mt-1">
-          Создайте отчёт вручную, голосом и прикрепите файлы любого формата.
-        </p>
+      {offline && (
+        <div className="rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+          Нет интернета — отправка отчёта недоступна. Данные на других экранах показаны из кэша.
+        </div>
+      )}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-3xl md:text-4xl font-bold">Новый отчёт</h1>
+          <p className="text-sm text-muted-foreground mt-1">
+            Создайте отчёт вручную, голосом и прикрепите файлы любого формата.
+          </p>
+        </div>
+        <FeatureHelpButton
+          featureId={
+            tab === "ai" ? "reports.new.ai" : tab === "voice" ? "reports.new.voice" : "reports.new.manual"
+          }
+          role={role}
+        />
       </div>
 
-      <div className="grid grid-cols-2 gap-3">
+      <FeatureHelpDialog
+        featureId="reports.new.ai"
+        role={role}
+        open={aiHelp.open}
+        onOpenChange={aiHelp.setOpen}
+      />
+      <FeatureHelpDialog
+        featureId="reports.new.voice"
+        role={role}
+        open={voiceHelp.open}
+        onOpenChange={voiceHelp.setOpen}
+      />
+      <FeatureHelpDialog
+        featureId="reports.new.manual"
+        role={role}
+        open={manualHelp.open}
+        onOpenChange={manualHelp.setOpen}
+      />
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <button
+          type="button"
+          onClick={() => setTab("ai")}
+          className={`rounded-2xl border-2 p-5 text-left transition ${tab === "ai" ? "border-primary bg-accent" : "border-border bg-card hover:border-primary/40"}`}
+        >
+          <Sparkles className="h-6 w-6 text-primary" />
+          <div className="font-semibold mt-3">AI-отчёт</div>
+          <div className="text-xs text-muted-foreground">Создаст отчёт автоматически</div>
+        </button>
         <button
           type="button"
           onClick={() => setTab("voice")}
@@ -174,19 +280,100 @@ function NewReportPage() {
         </button>
       </div>
 
+      {tab === "ai" && (
+        <div className="rounded-2xl border border-border bg-card p-6 space-y-4">
+          <div className="space-y-2">
+            <Label className="text-base">Скважина для AI-отчёта</Label>
+            <Select value={wellId} onValueChange={setWellId}>
+              <SelectTrigger className="h-12 text-base">
+                <SelectValue placeholder="Выберите скважину..." />
+              </SelectTrigger>
+              <SelectContent>
+                {wells.map((w) => (
+                  <SelectItem key={w.id} value={w.id} className="text-base py-3">
+                    {w.code} — {w.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {errors.wellId && <p className="text-sm text-destructive">{errors.wellId}</p>}
+          </div>
+          <div className="space-y-2">
+            <Label className="text-base">Заметка (необязательно)</Label>
+            <Textarea
+              value={comment}
+              onChange={(e) => setComment(e.target.value)}
+              rows={3}
+              className="text-base"
+              placeholder="Например: после осмотра, шум насоса"
+            />
+          </div>
+          <div className="rounded-xl bg-primary/10 border border-primary/20 p-4 text-sm leading-relaxed">
+            <Sparkles className="h-5 w-5 text-primary inline mr-2" />
+            AI сам заполнит параметры, напишет вывод и поставит оценку качества (0–100) и
+            «AI-отчётность» (0–100). Менеджер увидит обе оценки при согласовании.
+          </div>
+          <Button
+            className="w-full h-14 text-lg"
+            disabled={offline || generateAiReport.isPending || !wellId}
+            onClick={() => {
+              if (offline) {
+                toast.error("Нет интернета. AI-отчёт требует подключения.");
+                return;
+              }
+              const errs = validate();
+              setErrors(errs);
+              if (Object.keys(errs).length === 0) generateAiReport.mutate();
+            }}
+          >
+            {generateAiReport.isPending ? (
+              <>
+                <Loader2 className="h-5 w-5 mr-2 animate-spin" /> AI формирует отчёт...
+              </>
+            ) : (
+              <>
+                <Sparkles className="h-5 w-5 mr-2" /> Создать AI-отчёт
+              </>
+            )}
+          </Button>
+        </div>
+      )}
+
       {tab === "voice" && (
-        <div className="rounded-2xl border border-border bg-card p-8 text-center">
+        <div className="rounded-2xl border border-border bg-card p-8 text-center space-y-4">
           <button
             type="button"
             onClick={handleVoice}
-            className={`mx-auto h-32 w-32 rounded-full grid place-items-center transition ${listening ? "bg-primary text-primary-foreground animate-pulse" : "bg-accent text-primary"}`}
+            disabled={voice.processing}
+            className={`mx-auto h-32 w-32 rounded-full grid place-items-center transition ${
+              voice.recording
+                ? "bg-primary text-primary-foreground animate-pulse"
+                : "bg-accent text-primary"
+            }`}
           >
-            <Mic className="h-12 w-12" />
+            {voice.processing ? (
+              <Loader2 className="h-12 w-12 animate-spin" />
+            ) : (
+              <Mic className="h-12 w-12" />
+            )}
           </button>
-          <div className="mt-4 font-semibold">{listening ? "Слушаю..." : "Нажмите и говорите"}</div>
-          <p className="text-sm text-muted-foreground mt-1">
-            Пример: “Скважина UZ-104, температура 78 градусов, давление 120 атмосфер”.
+          <div className="font-semibold text-lg">
+            {voice.processing
+              ? "Обработка через OpenAI…"
+              : voice.recording
+                ? "Идёт запись — нажмите ещё раз"
+                : "Нажмите и говорите"}
+          </div>
+          <p className="text-sm text-muted-foreground max-w-md mx-auto leading-relaxed">
+            Пример: «Скважина UZ-104, температура 78, добыча 42, давление в НКТ 120, качаний 6».
+            Распознавание: OpenAI Whisper.
           </p>
+          {transcript && (
+            <div className="text-left rounded-xl bg-muted/50 p-4 text-sm border border-border max-w-lg mx-auto">
+              <div className="text-xs text-muted-foreground mb-1">Распознанный текст:</div>
+              {transcript}
+            </div>
+          )}
         </div>
       )}
 
@@ -320,7 +507,7 @@ function NewReportPage() {
             >
               Отмена
             </Button>
-            <Button type="submit" className="h-11 flex-1" disabled={createReport.isPending}>
+            <Button type="submit" className="h-11 flex-1" disabled={offline || createReport.isPending}>
               {createReport.isPending ? (
                 <>
                   <Loader2 className="h-4 w-4 mr-2 animate-spin" /> Отправка...

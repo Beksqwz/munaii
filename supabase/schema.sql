@@ -39,6 +39,8 @@ create table if not exists public.reports (
   operator_id uuid not null references public.profiles(id) on delete cascade,
   status text not null default 'pending' check (status in ('pending', 'approved', 'flagged', 'rejected')),
   ai_score integer not null default 0 check (ai_score between 0 and 100),
+  ai_confidence integer not null default 0 check (ai_confidence between 0 and 100),
+  ai_generated boolean not null default false,
   summary text not null default '',
   flag text,
   temperature numeric,

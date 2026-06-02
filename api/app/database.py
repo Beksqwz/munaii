@@ -109,6 +109,16 @@ def init_db():
                 created_at TEXT DEFAULT (datetime('now'))
             );
         """)
+        _migrate_reports_columns(conn)
         conn.commit()
     finally:
         conn.close()
+
+
+def _migrate_reports_columns(conn):
+    """Add AI columns to existing SQLite DBs."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(reports)").fetchall()}
+    if "ai_generated" not in cols:
+        conn.execute("ALTER TABLE reports ADD COLUMN ai_generated INTEGER DEFAULT 0")
+    if "ai_confidence" not in cols:
+        conn.execute("ALTER TABLE reports ADD COLUMN ai_confidence INTEGER DEFAULT 0")

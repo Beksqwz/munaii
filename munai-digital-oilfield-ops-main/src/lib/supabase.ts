@@ -6,7 +6,9 @@ const fallbackSupabaseUrl = "https://example.supabase.co";
 const fallbackSupabaseAnonKey = "missing-supabase-anon-key";
 
 if (!supabaseUrl || !supabaseAnonKey) {
-  console.warn("Supabase env vars are missing. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.");
+  console.error(
+    "[MUNAI] Supabase обязателен: задайте VITE_SUPABASE_URL и VITE_SUPABASE_ANON_KEY в .env",
+  );
 }
 
 export const supabase = createClient(

@@ -5,8 +5,19 @@ from sqlite3 import Connection
 from app.database import get_db
 from app import schemas
 from app.auth import get_current_user
+from app.notify import broadcast_notification
 
 router = APIRouter(prefix="/wells", tags=["wells"])
+
+_PARAM_FIELDS = (
+    "production24h",
+    "temperature",
+    "tubing_internal_p",
+    "tubing_external_p",
+    "annulus_p",
+    "pump_strokes",
+    "status",
+)
 
 
 def _last_report_label(created_at_str):
@@ -53,6 +64,23 @@ def _row_to_out(row, db: Connection) -> schemas.WellOut:
     )
 
 
+def _format_changes(old, updates: dict) -> str:
+    labels = {
+        "production24h": "добыча",
+        "temperature": "температура",
+        "tubing_internal_p": "P НКТ",
+        "tubing_external_p": "P снаружи",
+        "annulus_p": "затрубное P",
+        "pump_strokes": "качания",
+        "status": "статус",
+    }
+    parts = []
+    for key, val in updates.items():
+        if key in labels and old[key] != val:
+            parts.append(f"{labels[key]}: {old[key]} → {val}")
+    return "; ".join(parts) if parts else "параметры обновлены"
+
+
 @router.get("", response_model=list[schemas.WellOut])
 def list_wells(
     q: str = Query(default=""),
@@ -78,6 +106,60 @@ def get_well(well_id: str, db: Connection = Depends(get_db), current_user=Depend
     row = db.execute("SELECT * FROM wells WHERE id=?", (well_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Скважина не найдена")
+    return _row_to_out(row, db)
+
+
+@router.post("/{well_id}/adjust", response_model=schemas.WellOut)
+def adjust_well_params(
+    well_id: str,
+    body: schemas.WellAdjustParams,
+    db: Connection = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    row = db.execute("SELECT * FROM wells WHERE id=?", (well_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Скважина не найдена")
+
+    if current_user.role == "operator":
+        if row["operator_id"] != current_user.id:
+            raise HTTPException(status_code=403, detail="Можно управлять только своими скважинами")
+    elif current_user.role not in ("manager", "director", "admin"):
+        raise HTTPException(status_code=403, detail="Недостаточно прав")
+
+    updates = {k: v for k, v in body.dict(exclude_none=True).items() if k in _PARAM_FIELDS}
+    if not updates:
+        raise HTTPException(status_code=400, detail="Нет параметров для обновления")
+
+    if "status" in updates and updates["status"] not in ("active", "warning", "inactive", "broken"):
+        raise HTTPException(status_code=400, detail="Недопустимый статус")
+
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    updates["updated_at"] = now
+    change_text = _format_changes(row, updates)
+    set_clause = ", ".join(f"{k}=?" for k in updates)
+    db.execute(f"UPDATE wells SET {set_clause} WHERE id=?", list(updates.values()) + [well_id])
+
+    note = f" {body.note}" if body.note else ""
+    broadcast_notification(
+        db,
+        icon="activity",
+        title=f"Карта: {current_user.name} обновил {row['code']}",
+        body=f"{change_text}.{note}",
+        tone="info",
+    )
+
+    db.execute(
+        "INSERT INTO audit_logs(id,who,action,target,created_at) VALUES(?,?,?,?,?)",
+        (
+            str(uuid.uuid4()),
+            f"{current_user.name} ({current_user.role})",
+            "Изменил параметры на карте",
+            row["code"],
+            now,
+        ),
+    )
+
+    row = db.execute("SELECT * FROM wells WHERE id=?", (well_id,)).fetchone()
     return _row_to_out(row, db)
 
 

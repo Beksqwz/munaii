@@ -2,7 +2,8 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Search, Plus, Sparkles, Filter, Loader2, Trash2 } from "lucide-react";
+import { Search, Plus, Filter, Loader2, Trash2 } from "lucide-react";
+import { AiScoreBadge } from "@/components/ai-score-badge";
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { reportsApi } from "@/lib/api";
@@ -10,6 +11,9 @@ import { toast } from "sonner";
 import { formatDistanceToNow } from "date-fns";
 import { ru } from "date-fns/locale";
 import { useSession } from "@/lib/session";
+import { PageSkeleton } from "@/components/page-skeleton";
+import { useNetworkStatus } from "@/lib/network-status";
+import { pollIntervalMs } from "@/lib/query-client";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 export const Route = createFileRoute("/app/reports")({
@@ -19,6 +23,7 @@ export const Route = createFileRoute("/app/reports")({
 
 function ReportsPage() {
   const { role } = useSession();
+  const { slow } = useNetworkStatus();
   const qc = useQueryClient();
   const [q, setQ] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
@@ -26,7 +31,7 @@ function ReportsPage() {
   const { data: reports = [], isLoading } = useQuery({
     queryKey: ["reports", q, statusFilter],
     queryFn: () => reportsApi.list(q, statusFilter),
-    refetchInterval: 30000,
+    refetchInterval: pollIntervalMs(30_000, slow),
   });
 
   const deleteReport = useMutation({
@@ -65,10 +70,8 @@ function ReportsPage() {
         </Select>
       </div>
 
-      {isLoading ? (
-        <div className="flex items-center justify-center h-48">
-          <Loader2 className="h-8 w-8 animate-spin text-primary" />
-        </div>
+      {isLoading && reports.length === 0 ? (
+        <PageSkeleton variant="list" />
       ) : (
         <div className="rounded-2xl border border-border bg-card overflow-hidden">
           <div className="divide-y divide-border">
@@ -86,9 +89,12 @@ function ReportsPage() {
                   <div>{r.operator_name}</div>
                   <div>{formatDistanceToNow(new Date(r.created_at), { addSuffix: true, locale: ru })}</div>
                 </div>
-                <div className="flex items-center gap-1 text-xs text-muted-foreground">
-                  <Sparkles className="h-3.5 w-3.5 text-primary" /> AI {r.ai_score}/100
-                </div>
+                <AiScoreBadge
+                  aiScore={r.ai_score}
+                  aiConfidence={r.ai_confidence}
+                  aiGenerated={r.ai_generated}
+                  compact
+                />
                 <StatusBadge status={r.status} />
                 {(role === "admin" || role === "director") && (
                   <Button variant="ghost" size="sm" className="h-9 text-destructive hover:text-destructive" onClick={() => deleteReport.mutate(r.id)} disabled={deleteReport.isPending}>

@@ -113,6 +113,22 @@ class WellUpdate(BaseModel):
     manager_id: Optional[str] = None
 
 
+class WellAdjustParams(BaseModel):
+    production24h: Optional[float] = None
+    temperature: Optional[float] = None
+    tubing_internal_p: Optional[float] = None
+    tubing_external_p: Optional[float] = None
+    annulus_p: Optional[float] = None
+    pump_strokes: Optional[int] = None
+    status: Optional[str] = None
+    note: Optional[str] = None
+
+
+class ReportGenerateAI(BaseModel):
+    well_id: str
+    note: Optional[str] = None
+
+
 class ReportOut(BaseModel):
     id: str
     well_id: str
@@ -122,6 +138,8 @@ class ReportOut(BaseModel):
     operator_name: Optional[str] = None
     status: str
     ai_score: int
+    ai_confidence: int = 0
+    ai_generated: bool = False
     summary: str
     flag: Optional[str] = None
     temperature: Optional[float] = None
@@ -203,6 +221,36 @@ class DashboardStats(BaseModel):
     total_production: float
     production_trend: List[dict]
     well_statuses: List[dict]
+
+
+class WellContext(BaseModel):
+    id: str
+    code: str
+    name: str
+    status: str = "active"
+    product: str = "oil"
+    production24h: float = 0
+    temperature: float = 0
+    tubing_internal_p: float = 0
+    tubing_external_p: float = 0
+    annulus_p: float = 0
+    pump_strokes: int = 0
+    operator_id: Optional[str] = None
+
+
+class GenerateReportDraftRequest(BaseModel):
+    well_id: str
+    note: Optional[str] = None
+    well: Optional[WellContext] = None
+
+
+class VoiceParseRequest(BaseModel):
+    text: str
+    wells: List[WellContext] = []
+
+
+class TranscribeResponse(BaseModel):
+    text: str
 
 
 class AIChatRequest(BaseModel):

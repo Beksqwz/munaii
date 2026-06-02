@@ -1,4 +1,6 @@
 import { isSupabaseConfigured, supabase } from "./supabase";
+import { fetchWithRetry } from "./fetch-retry";
+import { aiProxy, type AiReportDraft } from "./ai-proxy";
 import {
   allUsersAdmin as mockUsersData,
   auditLog as mockAuditData,
@@ -14,6 +16,93 @@ import {
 const BASE_URL =
   import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? "http://localhost:8000/api" : "/api");
 
+/** Data layer: Supabase when configured; demo store only as offline fallback. */
+function useFastApi() {
+  return !isSupabaseConfigured();
+}
+
+function requireSupabase() {
+  if (!isSupabaseConfigured()) {
+    throw new Error(
+      "Supabase не настроен. Укажите VITE_SUPABASE_URL и VITE_SUPABASE_ANON_KEY в .env (см. .env.example).",
+    );
+  }
+}
+
+async function broadcastSupabaseNotifications(
+  title: string,
+  body: string,
+  tone: ApiNotification["tone"] = "info",
+) {
+  const { data: profiles, error } = await supabase
+    .from("profiles")
+    .select("id")
+    .eq("active", true);
+  if (error || !profiles?.length) return;
+  await supabase.from("notifications").insert(
+    profiles.map((p) => ({
+      user_id: p.id,
+      icon: tone === "warning" ? "alert" : "activity",
+      title,
+      body,
+      tone,
+      unread: true,
+    })),
+  );
+}
+
+async function insertReportFromDraft(
+  wellId: string,
+  draft: AiReportDraft,
+  aiGenerated: boolean,
+): Promise<ApiReport> {
+  const user = await currentUser();
+  const status = draft.flag ? ("flagged" as const) : ("pending" as const);
+  const insert = {
+    well_id: wellId,
+    operator_id: user.id,
+    status,
+    ai_score: draft.ai_score,
+    ai_confidence: draft.ai_confidence,
+    ai_generated: aiGenerated,
+    summary: draft.summary,
+    flag: draft.flag,
+    temperature: draft.temperature,
+    production24h: draft.production24h,
+    tubing_internal_p: draft.tubing_internal_p,
+    tubing_external_p: draft.tubing_external_p,
+    annulus_p: draft.annulus_p,
+    pump_strokes: draft.pump_strokes,
+    comment: draft.comment,
+  };
+
+  const { data, error } = await supabase.from("reports").insert(insert).select("*").single<ReportRow>();
+  if (error) throw new Error(error.message);
+
+  await Promise.all([
+    supabase
+      .from("wells")
+      .update({
+        production24h: draft.production24h,
+        temperature: draft.temperature,
+        tubing_internal_p: draft.tubing_internal_p,
+        tubing_external_p: draft.tubing_external_p,
+        annulus_p: draft.annulus_p,
+        pump_strokes: draft.pump_strokes,
+        status: draft.flag ? "warning" : "active",
+      })
+      .eq("id", wellId),
+    broadcastSupabaseNotifications(
+      aiGenerated ? `AI-отчёт: ${(await wellsApi.get(wellId)).code}` : "Новый отчёт",
+      `${user.name}: ${draft.summary.slice(0, 120)}`,
+      draft.flag ? "warning" : "info",
+    ),
+    insertAudit(aiGenerated ? "Создал AI-отчёт" : "Создал отчёт", wellId),
+  ]);
+
+  return reportsApi.get(data.id);
+}
+
 function getToken(): string | null {
   return localStorage.getItem("munai_token");
 }
@@ -26,7 +115,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   };
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  const res = await fetch(`${BASE_URL}${path}`, { ...options, headers });
+  const res = await fetchWithRetry(`${BASE_URL}${path}`, { ...options, headers });
 
   if (res.status === 401) {
     localStorage.removeItem("munai_token");
@@ -53,6 +142,8 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 const get = <T>(path: string) => request<T>(path);
 const post = <T>(path: string, body: unknown) =>
   request<T>(path, { method: "POST", body: JSON.stringify(body) });
+const put = <T>(path: string, body: unknown) =>
+  request<T>(path, { method: "PUT", body: JSON.stringify(body) });
 const del = <T>(path: string) => request<T>(path, { method: "DELETE" });
 
 export interface ApiUser {
@@ -97,6 +188,8 @@ export interface ApiReport {
   operator_name: string | null;
   status: "pending" | "approved" | "flagged" | "rejected";
   ai_score: number;
+  ai_confidence: number;
+  ai_generated: boolean;
   summary: string;
   flag: string | null;
   temperature: number | null;
@@ -224,6 +317,8 @@ const demoReportsStore: ApiReport[] = mockReportsData.map((report, index) => {
     operator_name: report.operator,
     status: report.status,
     ai_score: report.aiScore,
+    ai_confidence: report.aiConfidence ?? (report.aiGenerated ? 92 : 65),
+    ai_generated: report.aiGenerated ?? false,
     summary: report.summary,
     flag: report.flag ?? null,
     temperature: well.temperature,
@@ -321,6 +416,8 @@ type ReportRow = {
   operator_id: string;
   status: ApiReport["status"];
   ai_score: number | null;
+  ai_confidence?: number | null;
+  ai_generated?: boolean | null;
   summary: string | null;
   flag: string | null;
   temperature: number | null;
@@ -382,6 +479,11 @@ async function getProfile(userId: string, fallbackEmail: string): Promise<ApiUse
 }
 
 async function currentUser(): Promise<ApiUser> {
+  if (useFastApi()) {
+    const token = getToken();
+    if (!token || token.startsWith("demo-token-")) return demoCurrentUser();
+    return get<ApiUser>("/auth/me");
+  }
   if (!isSupabaseConfigured()) return demoCurrentUser();
   assertSupabase();
   const { data, error } = await supabase.auth.getUser();
@@ -429,8 +531,10 @@ function reportQuality(data: {
   }
 
   ai_score = Math.max(0, ai_score);
+  const ai_confidence = issues.length ? 68 : 72;
   return {
     ai_score,
+    ai_confidence,
     flag,
     status: flag ? ("flagged" as const) : ("pending" as const),
     summary: issues.length ? `Выявлено: ${issues.join("; ")}.` : "Параметры в норме.",
@@ -532,6 +636,8 @@ function mapReport(
     operator_name: operator?.name ?? null,
     status: row.status,
     ai_score: row.ai_score ?? 0,
+    ai_confidence: row.ai_confidence ?? 0,
+    ai_generated: Boolean(row.ai_generated),
     summary: row.summary ?? "",
     flag: row.flag,
     temperature: row.temperature,
@@ -557,6 +663,19 @@ async function insertAudit(action: string, target: string) {
   } catch {
     // Аудит не должен ломать основное действие пользователя.
   }
+}
+
+function pushDemoBroadcast(title: string, body: string, tone: ApiNotification["tone"] = "info") {
+  const now = new Date().toISOString();
+  demoNotificationsStore.unshift({
+    id: crypto.randomUUID(),
+    icon: "activity",
+    title,
+    body,
+    tone,
+    unread: true,
+    created_at: now,
+  });
 }
 
 export const authApi = {
@@ -658,6 +777,7 @@ export const authApi = {
 
 export const dashboardApi = {
   stats: async (): Promise<DashboardStats> => {
+    if (useFastApi()) return get<DashboardStats>("/dashboard/stats");
     if (!isSupabaseConfigured()) {
       return {
         active_wells: demoWellsStore.filter((well) => well.status === "active").length,
@@ -723,6 +843,13 @@ export const dashboardApi = {
 
 export const wellsApi = {
   list: async (q?: string, status?: string): Promise<ApiWell[]> => {
+    if (useFastApi()) {
+      const params = new URLSearchParams();
+      if (q) params.set("q", q);
+      if (status) params.set("status", status);
+      const qs = params.toString();
+      return get<ApiWell[]>(`/wells${qs ? `?${qs}` : ""}`);
+    }
     if (!isSupabaseConfigured()) {
       const needle = q?.toLowerCase().trim();
       return demoWellsStore.filter((well) => {
@@ -735,11 +862,11 @@ export const wellsApi = {
       });
     }
     assertSupabase();
-    let query = supabase.from("wells").select("*").order("code").returns<WellRow[]>();
+    let query = supabase.from("wells").select("*").order("code");
     if (status && status !== "all") query = query.eq("status", status);
     if (q) query = query.or(`code.ilike.%${q}%,name.ilike.%${q}%`);
 
-    const { data, error } = await query;
+    const { data, error } = await query.returns<WellRow[]>();
     if (error) throw new Error(error.message);
 
     const rows = data ?? [];
@@ -748,6 +875,7 @@ export const wellsApi = {
     return rows.map((row) => mapWell(row, profiles, latest));
   },
   get: async (id: string): Promise<ApiWell> => {
+    if (useFastApi()) return get<ApiWell>(`/wells/${id}`);
     if (!isSupabaseConfigured()) {
       const well = demoWellsStore.find((item) => item.id === id);
       if (!well) throw new Error("Скважина не найдена");
@@ -760,7 +888,92 @@ export const wellsApi = {
     const latest = await latestReportTimes([data.id]);
     return mapWell(data, profiles, latest);
   },
+  adjustParams: async (
+    id: string,
+    body: {
+      production24h?: number;
+      temperature?: number;
+      tubing_internal_p?: number;
+      tubing_external_p?: number;
+      annulus_p?: number;
+      pump_strokes?: number;
+      status?: ApiWell["status"];
+      note?: string;
+    },
+  ): Promise<ApiWell> => {
+    if (useFastApi()) return post<ApiWell>(`/wells/${id}/adjust`, body);
+
+    if (isSupabaseConfigured()) {
+      assertSupabase();
+      const user = await currentUser();
+      const existing = await wellsApi.get(id);
+      if (user.role === "operator" && existing.operator_id !== user.id) {
+        throw new Error("Можно управлять только своими скважинами");
+      }
+      const updates = Object.fromEntries(
+        Object.entries(body).filter(
+          ([key, val]) =>
+            val !== undefined &&
+            key !== "note" &&
+            [
+              "production24h",
+              "temperature",
+              "tubing_internal_p",
+              "tubing_external_p",
+              "annulus_p",
+              "pump_strokes",
+              "status",
+            ].includes(key),
+        ),
+      );
+      const { error } = await supabase.from("wells").update(updates).eq("id", id);
+      if (error) throw new Error(error.message);
+      const note = body.note ? ` ${body.note}` : "";
+      await broadcastSupabaseNotifications(
+        `Карта: ${user.name} обновил ${existing.code}`,
+        `Параметры скважины изменены.${note}`,
+        "info",
+      );
+      await insertAudit("Изменил параметры на карте", existing.code);
+      return wellsApi.get(id);
+    }
+
+    const user = await currentUser();
+    const index = demoWellsStore.findIndex((well) => well.id === id);
+    if (index < 0) throw new Error("Скважина не найдена");
+    const well = demoWellsStore[index];
+    if (user.role === "operator" && well.operator_id !== user.id) {
+      throw new Error("Можно управлять только своими скважинами");
+    }
+
+    const changes: string[] = [];
+    const apply = (key: keyof ApiWell, label: string, val: number | string | undefined) => {
+      if (val === undefined) return;
+      if (well[key] !== val) changes.push(`${label}: ${well[key]} → ${val}`);
+      (well as unknown as Record<string, unknown>)[key] = val;
+    };
+    apply("production24h", "добыча", body.production24h);
+    apply("temperature", "температура", body.temperature);
+    apply("tubing_internal_p", "P НКТ", body.tubing_internal_p);
+    apply("tubing_external_p", "P снаружи", body.tubing_external_p);
+    apply("annulus_p", "затрубное P", body.annulus_p);
+    apply("pump_strokes", "качания", body.pump_strokes);
+    apply("status", "статус", body.status);
+    well.updated_at = new Date().toISOString();
+    demoWellsStore[index] = well;
+    pushDemoBroadcast(
+      `Карта: ${user.name} обновил ${well.code}`,
+      changes.length ? changes.join("; ") : "параметры обновлены",
+      "info",
+    );
+    return well;
+  },
   create: async (body: Partial<ApiWell>): Promise<ApiWell> => {
+    if (useFastApi()) {
+      const user = await currentUser();
+      requireRole(user, ["manager", "director", "admin"]);
+      return post<ApiWell>("/wells", body);
+    }
     if (!isSupabaseConfigured()) {
       const user = await currentUser();
       requireRole(user, ["manager", "director", "admin"]);
@@ -829,6 +1042,11 @@ export const wellsApi = {
     return wellsApi.get(data.id);
   },
   update: async (id: string, body: Partial<ApiWell>): Promise<ApiWell> => {
+    if (useFastApi()) {
+      const user = await currentUser();
+      requireRole(user, ["manager", "director", "admin"]);
+      return put<ApiWell>(`/wells/${id}`, body);
+    }
     if (!isSupabaseConfigured()) {
       const user = await currentUser();
       requireRole(user, ["manager", "director", "admin"]);
@@ -908,6 +1126,13 @@ export const wellsApi = {
 
 export const reportsApi = {
   list: async (q?: string, status?: string): Promise<ApiReport[]> => {
+    if (useFastApi()) {
+      const params = new URLSearchParams();
+      if (q) params.set("q", q);
+      if (status) params.set("status", status ?? "all");
+      const qs = params.toString();
+      return get<ApiReport[]>(`/reports${qs ? `?${qs}` : ""}`);
+    }
     if (!isSupabaseConfigured()) {
       const user = await currentUser();
       const needle = q?.toLowerCase().trim();
@@ -922,15 +1147,11 @@ export const reportsApi = {
       });
     }
     const user = await currentUser();
-    let query = supabase
-      .from("reports")
-      .select("*")
-      .order("created_at", { ascending: false })
-      .returns<ReportRow[]>();
+    let query = supabase.from("reports").select("*").order("created_at", { ascending: false });
     if (user.role === "operator") query = query.eq("operator_id", user.id);
     if (status && status !== "all") query = query.eq("status", status);
 
-    const { data, error } = await query;
+    const { data, error } = await query.returns<ReportRow[]>();
     if (error) throw new Error(error.message);
 
     let rows = data ?? [];
@@ -978,6 +1199,7 @@ export const reportsApi = {
     pump_strokes?: number;
     comment?: string;
   }): Promise<ApiReport> => {
+    if (useFastApi()) return post<ApiReport>("/reports", body);
     if (!isSupabaseConfigured()) {
       const user = await currentUser();
       const well = demoWellsStore.find((item) => item.id === body.well_id);
@@ -993,6 +1215,8 @@ export const reportsApi = {
         operator_name: user.name,
         status: quality.status,
         ai_score: quality.ai_score,
+        ai_confidence: quality.ai_confidence,
+        ai_generated: false,
         summary: quality.summary,
         flag: quality.flag,
         temperature: body.temperature ?? null,
@@ -1025,15 +1249,11 @@ export const reportsApi = {
         created_at: now,
       });
       if (quality.flag) {
-        demoNotificationsStore.unshift({
-          id: crypto.randomUUID(),
-          icon: "alert",
-          title: "AI: обнаружена аномалия",
-          body: quality.flag,
-          tone: "warning",
-          unread: true,
-          created_at: now,
-        });
+        pushDemoBroadcast(
+          `AI: аномалия на ${well.code}`,
+          `${quality.summary} (оценка ${quality.ai_score}/100)`,
+          "warning",
+        );
       }
       return report;
     }
@@ -1044,6 +1264,8 @@ export const reportsApi = {
       operator_id: user.id,
       status: quality.status,
       ai_score: quality.ai_score,
+      ai_confidence: quality.ai_confidence,
+      ai_generated: false,
       summary: quality.summary,
       flag: quality.flag,
     };
@@ -1081,11 +1303,69 @@ export const reportsApi = {
 
     return reportsApi.get(data.id);
   },
+  generateAi: async (body: { well_id: string; note?: string }): Promise<ApiReport> => {
+    const well = useFastApi()
+      ? demoWellsStore.find((item) => item.id === body.well_id)
+      : await wellsApi.get(body.well_id);
+    if (!well) throw new Error("Скважина не найдена");
+
+    const user = await currentUser();
+    if (user.role === "operator" && well.operator_id && well.operator_id !== user.id) {
+      throw new Error("Можно создавать AI-отчёт только по своим скважинам");
+    }
+
+    let draft: AiReportDraft;
+    try {
+      draft = await aiProxy.generateReportDraft(body.well_id, well, body.note);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Ошибка AI";
+      throw new Error(
+        `${msg}. Проверьте OPENAI_API_KEY в Vercel и что API /api доступен.`,
+      );
+    }
+
+    if (isSupabaseConfigured()) {
+      return insertReportFromDraft(body.well_id, draft, true);
+    }
+
+    const now = new Date().toISOString();
+    const report: ApiReport = {
+      id: crypto.randomUUID(),
+      well_id: well.id,
+      well_code: well.code,
+      well_name: well.name,
+      operator_id: user.id,
+      operator_name: user.name,
+      status: draft.flag ? "flagged" : "pending",
+      ai_score: draft.ai_score,
+      ai_confidence: draft.ai_confidence,
+      ai_generated: true,
+      summary: draft.summary,
+      flag: draft.flag,
+      temperature: draft.temperature,
+      production24h: draft.production24h,
+      tubing_internal_p: draft.tubing_internal_p,
+      tubing_external_p: draft.tubing_external_p,
+      annulus_p: draft.annulus_p,
+      pump_strokes: draft.pump_strokes,
+      comment: draft.comment,
+      created_at: now,
+      reviewed_at: null,
+    };
+    demoReportsStore.unshift(report);
+    pushDemoBroadcast(`AI-отчёт: ${well.code}`, `AI-оценка ${draft.ai_confidence}/100`, "info");
+    return report;
+  },
   review: async (
     id: string,
     status: "approved" | "rejected",
     comment?: string,
   ): Promise<ApiReport> => {
+    if (useFastApi()) {
+      const user = await currentUser();
+      requireRole(user, ["manager", "director", "admin"]);
+      return post<ApiReport>(`/reports/${id}/review`, { status, comment });
+    }
     if (!isSupabaseConfigured()) {
       const user = await currentUser();
       requireRole(user, ["manager", "director", "admin"]);
@@ -1349,6 +1629,7 @@ export const usersApi = {
 
 export const notificationsApi = {
   list: async (): Promise<ApiNotification[]> => {
+    if (useFastApi()) return get<ApiNotification[]>("/notifications");
     if (!isSupabaseConfigured()) return demoNotificationsStore;
     const user = await currentUser();
     const { data, error } = await supabase
@@ -1361,6 +1642,7 @@ export const notificationsApi = {
     return data ?? [];
   },
   markRead: async (id: string) => {
+    if (useFastApi()) return post<{ ok: boolean }>(`/notifications/${id}/read`, {});
     if (!isSupabaseConfigured()) {
       const notification = demoNotificationsStore.find((item) => item.id === id);
       if (notification) notification.unread = false;
@@ -1371,6 +1653,7 @@ export const notificationsApi = {
     return { ok: true };
   },
   markAllRead: async () => {
+    if (useFastApi()) return post<{ ok: boolean }>("/notifications/read-all", {});
     if (!isSupabaseConfigured()) {
       demoNotificationsStore.forEach((notification) => {
         notification.unread = false;
@@ -1457,7 +1740,25 @@ export const auditApi = {
 };
 
 export const aiApi = {
+  transcribe: (audio: Blob, filename?: string) => aiProxy.transcribe(audio, filename),
+  parseVoice: (text: string, wells: ApiWell[]) => aiProxy.parseVoice(text, wells),
+
   chat: async (message: string) => {
+    if (isSupabaseConfigured()) {
+      try {
+        return await aiProxy.chat(message);
+      } catch {
+        // fallback below
+      }
+    }
+    if (!useFastApi()) {
+      try {
+        return await post<{ reply: string; suggestions: string[] }>("/ai/chat", { message });
+      } catch {
+        // fallback
+      }
+    }
+
     const lower = message.toLowerCase();
     const [reports, wells] = await Promise.all([reportsApi.list(), wellsApi.list()]);
     const flagged = reports.filter((report) => report.status === "flagged").length;
@@ -1491,6 +1792,24 @@ export const aiApi = {
     };
   },
   insights: async () => {
+    if (isSupabaseConfigured()) {
+      try {
+        return await aiProxy.insights();
+      } catch {
+        // fallback
+      }
+    }
+    if (!useFastApi()) {
+      try {
+        return get<{
+          insights: Array<{ tone: string; title: string; desc: string }>;
+          suggestions: string[];
+        }>("/ai/insights");
+      } catch {
+        // fallback
+      }
+    }
+
     const [reports, wells] = await Promise.all([reportsApi.list(), wellsApi.list()]);
     const flagged = reports.filter((report) => report.status === "flagged").length;
     const lowProduction = wells.filter((well) => well.production24h < 20).length;

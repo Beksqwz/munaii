@@ -71,24 +71,31 @@ const rand = (min: number, max: number) => +(Math.random() * (max - min) + min).
 
 const statuses: WellStatus[] = ["active", "active", "active", "warning", "inactive", "broken"];
 
-export const wells: Well[] = Array.from({ length: 24 }).map((_, i) => ({
-  id: `w-${i + 1}`,
-  code: `UZ-${(101 + i).toString()}`,
-  name: `Скважина №${101 + i}`,
-  status: statuses[i % statuses.length],
-  product: i % 5 === 0 ? "gas" : i % 7 === 0 ? "condensate" : "oil",
-  production24h: rand(8, 78),
-  temperature: rand(38, 92),
-  tubingInternalP: rand(45, 180),
-  tubingExternalP: rand(20, 90),
-  annulusP: rand(2, 18),
-  pumpStrokes: Math.round(rand(4, 9)),
-  lat: 12 + ((i * 37) % 76),
-  lng: 8 + ((i * 53) % 84),
-  operatorId: i % 2 === 0 ? "u-op-01" : "u-op-02",
-  managerId: "u-mg-01",
-  lastReport: `${(i % 12) + 1}ч назад`,
-}));
+const BASE_LAT = 43.645;
+const BASE_LNG = 52.875;
+
+export const wells: Well[] = Array.from({ length: 24 }).map((_, i) => {
+  const row = Math.floor(i / 6);
+  const col = i % 6;
+  return {
+    id: `w-${i + 1}`,
+    code: `UZ-${(101 + i).toString()}`,
+    name: `Скважина №${101 + i}`,
+    status: statuses[i % statuses.length],
+    product: i % 5 === 0 ? "gas" : i % 7 === 0 ? "condensate" : "oil",
+    production24h: rand(8, 78),
+    temperature: rand(38, 92),
+    tubingInternalP: rand(45, 180),
+    tubingExternalP: rand(20, 90),
+    annulusP: rand(2, 18),
+    pumpStrokes: Math.round(rand(4, 9)),
+    lat: +(BASE_LAT + row * 0.009 + (i % 3) * 0.001).toFixed(5),
+    lng: +(BASE_LNG + col * 0.011 + (i % 4) * 0.001).toFixed(5),
+    operatorId: i % 2 === 0 ? "u-op-01" : "u-op-02",
+    managerId: "u-mg-01",
+    lastReport: `${(i % 12) + 1}ч назад`,
+  };
+});
 
 export interface Report {
   id: string;
@@ -97,13 +104,15 @@ export interface Report {
   createdAt: string;
   status: "pending" | "approved" | "flagged" | "rejected";
   aiScore: number; // 0-100
+  aiConfidence?: number;
+  aiGenerated?: boolean;
   summary: string;
   flag?: string;
 }
 
 export const reports: Report[] = [
   { id: "r-1", wellCode: "UZ-101", operator: "Айбек С.", createdAt: "Сегодня, 09:14", status: "pending", aiScore: 92, summary: "Параметры в норме, добыча стабильна." },
-  { id: "r-2", wellCode: "UZ-104", operator: "Айбек С.", createdAt: "Сегодня, 08:02", status: "flagged", aiScore: 41, summary: "Температура выше нормы на 12%.", flag: "Аномалия температуры" },
+  { id: "r-2", wellCode: "UZ-104", operator: "Айбек С.", createdAt: "Сегодня, 08:02", status: "flagged", aiScore: 41, aiConfidence: 94, aiGenerated: true, summary: "Температура выше нормы на 12%.", flag: "Аномалия температуры" },
   { id: "r-3", wellCode: "UZ-108", operator: "Нурлан Т.", createdAt: "Вчера, 18:30", status: "approved", aiScore: 96, summary: "Замер давления выполнен корректно." },
   { id: "r-4", wellCode: "UZ-112", operator: "Айбек С.", createdAt: "Вчера, 16:11", status: "approved", aiScore: 88, summary: "Стандартный суточный замер." },
   { id: "r-5", wellCode: "UZ-117", operator: "Нурлан Т.", createdAt: "Вчера, 12:45", status: "rejected", aiScore: 22, summary: "Нечитаемый файл, требуется повторная подача.", flag: "Низкое качество данных" },

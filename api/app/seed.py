@@ -31,16 +31,20 @@ def seed_db(conn):
 
     statuses = ["active", "active", "active", "warning", "inactive", "broken"]
     rnd = random.Random(42)
+    base_lat, base_lng = 43.645, 52.875
     wells = []
     for i in range(24):
         st = statuses[i % len(statuses)]
         product = "gas" if i % 5 == 0 else "condensate" if i % 7 == 0 else "oil"
+        row_idx, col_idx = divmod(i, 6)
+        lat = round(base_lat + row_idx * 0.009 + rnd.uniform(-0.002, 0.002), 5)
+        lng = round(base_lng + col_idx * 0.011 + rnd.uniform(-0.002, 0.002), 5)
         wells.append((
             f"w-{i+1}", f"UZ-{101+i}", f"Скважина №{101+i}", st, product,
             round(rnd.uniform(8, 78), 1), round(rnd.uniform(38, 92), 1),
             round(rnd.uniform(45, 180), 1), round(rnd.uniform(20, 90), 1),
             round(rnd.uniform(2, 18), 1), rnd.randint(4, 9),
-            round(52.0 + (i * 0.15) % 3.0, 4), round(52.0 + (i * 0.23) % 5.0, 4),
+            lat, lng,
             "u-op-01" if i % 2 == 0 else "u-op-02", "u-mg-01",
             _dt(now), _dt(now)
         ))

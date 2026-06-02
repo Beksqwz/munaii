@@ -5,34 +5,22 @@ from sqlite3 import Connection
 from app.database import get_db
 from app import schemas
 from app.auth import get_current_user
+from app.ai_service import analyze_report, generate_well_report
+from app.notify import broadcast_notification
 
 router = APIRouter(prefix="/reports", tags=["reports"])
 
 
-def _ai_score(data: schemas.ReportCreate) -> tuple[int, str, str | None]:
-    score = 100
-    flag = None
-    issues = []
-    if data.temperature and data.temperature > 90:
-        score -= 30
-        issues.append("Критически высокая температура")
-        flag = "Аномалия температуры"
-    elif data.temperature and data.temperature > 80:
-        score -= 15
-        issues.append("Повышенная температура")
-    if data.production24h and data.production24h < 10:
-        score -= 20
-        issues.append("Низкая суточная добыча")
-    if data.tubing_internal_p and data.tubing_internal_p > 160:
-        score -= 25
-        issues.append("Высокое давление в НКТ")
-        flag = flag or "Превышение давления"
-    if data.pump_strokes and data.pump_strokes < 3:
-        score -= 20
-        issues.append("Низкая частота качания")
-    score = max(0, score)
-    summary = "Параметры в норме." if not issues else "Выявлено: " + "; ".join(issues) + "."
-    return score, summary, flag
+def _ai_score(body: schemas.ReportCreate, well_code: str) -> tuple[int, str, str | None, int]:
+    data = body.dict()
+    return analyze_report(well_code, data)
+
+
+def _row_get(row, key: str, default=None):
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return default
 
 
 def _row_to_out(row, db: Connection) -> schemas.ReportOut:
@@ -45,6 +33,8 @@ def _row_to_out(row, db: Connection) -> schemas.ReportOut:
         operator_id=row["operator_id"],
         operator_name=op["name"] if op else None,
         status=row["status"], ai_score=row["ai_score"],
+        ai_confidence=int(_row_get(row, "ai_confidence", 0) or 0),
+        ai_generated=bool(_row_get(row, "ai_generated", 0)),
         summary=row["summary"] or "", flag=row["flag"],
         temperature=row["temperature"], production24h=row["production24h"],
         tubing_internal_p=row["tubing_internal_p"], tubing_external_p=row["tubing_external_p"],
@@ -80,7 +70,9 @@ def list_reports(
 def pending_reports(db: Connection = Depends(get_db), current_user=Depends(get_current_user)):
     if current_user.role not in ("manager", "director", "admin"):
         raise HTTPException(status_code=403, detail="Недостаточно прав")
-    rows = db.execute("SELECT * FROM reports WHERE status='pending' ORDER BY created_at DESC").fetchall()
+    rows = db.execute(
+        "SELECT * FROM reports WHERE status IN ('pending','flagged') ORDER BY created_at DESC"
+    ).fetchall()
     return [_row_to_out(r, db) for r in rows]
 
 
@@ -92,31 +84,118 @@ def get_report(report_id: str, db: Connection = Depends(get_db), current_user=De
     return _row_to_out(row, db)
 
 
+@router.post("/generate-ai", response_model=schemas.ReportOut)
+def generate_ai_report(
+    body: schemas.ReportGenerateAI,
+    db: Connection = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    row = db.execute("SELECT * FROM wells WHERE id=?", (body.well_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Скважина не найдена")
+    if current_user.role == "operator" and row["operator_id"] != current_user.id:
+        raise HTTPException(status_code=403, detail="Можно создавать отчёт только по своим скважинам")
+
+    well_dict = dict(row)
+    draft = generate_well_report(well_dict, body.note)
+    flag = draft.get("flag")
+    score = int(draft["ai_score"])
+    confidence = int(draft["ai_confidence"])
+    summary = str(draft["summary"])
+    rid = str(uuid.uuid4())
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    status = "flagged" if flag else "pending"
+
+    db.execute(
+        "INSERT INTO reports(id,well_id,operator_id,status,ai_score,ai_confidence,ai_generated,"
+        "summary,flag,temperature,production24h,tubing_internal_p,tubing_external_p,annulus_p,"
+        "pump_strokes,comment,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            rid, body.well_id, current_user.id, status, score, confidence, 1,
+            summary, flag,
+            draft["temperature"], draft["production24h"], draft["tubing_internal_p"],
+            draft["tubing_external_p"], draft["annulus_p"], draft["pump_strokes"],
+            draft.get("comment"), now,
+        ),
+    )
+    db.execute(
+        "UPDATE wells SET production24h=?, temperature=?, tubing_internal_p=?, "
+        "tubing_external_p=?, annulus_p=?, pump_strokes=?, status=?, updated_at=? WHERE id=?",
+        (
+            draft["production24h"], draft["temperature"], draft["tubing_internal_p"],
+            draft["tubing_external_p"], draft["annulus_p"], draft["pump_strokes"],
+            "warning" if flag else "active", now, body.well_id,
+        ),
+    )
+    broadcast_notification(
+        db,
+        icon="sparkles",
+        title=f"AI-отчёт: {row['code']}",
+        body=f"{current_user.name} создал AI-отчёт. AI-оценка: {confidence}/100",
+        tone="info",
+    )
+    if flag:
+        broadcast_notification(
+            db,
+            icon="alert",
+            title=f"AI: аномалия на {row['code']}",
+            body=f"{summary} (качество {score}/100)",
+            tone="warning",
+        )
+    db.execute(
+        "INSERT INTO audit_logs(id,who,action,target,created_at) VALUES(?,?,?,?,?)",
+        (str(uuid.uuid4()), f"{current_user.name} ({current_user.role})", "Создал AI-отчёт", row["code"], now),
+    )
+    row = db.execute("SELECT * FROM reports WHERE id=?", (rid,)).fetchone()
+    return _row_to_out(row, db)
+
+
 @router.post("", response_model=schemas.ReportOut)
 def create_report(body: schemas.ReportCreate, db: Connection = Depends(get_db), current_user=Depends(get_current_user)):
-    well = db.execute("SELECT id FROM wells WHERE id=?", (body.well_id,)).fetchone()
+    well = db.execute("SELECT id, code FROM wells WHERE id=?", (body.well_id,)).fetchone()
     if not well:
         raise HTTPException(status_code=404, detail="Скважина не найдена")
-    score, summary, flag = _ai_score(body)
+    score, summary, flag, confidence = _ai_score(body, well["code"])
     rid = str(uuid.uuid4())
     now = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
     status = "flagged" if flag else "pending"
     db.execute(
-        "INSERT INTO reports(id,well_id,operator_id,status,ai_score,summary,flag,"
-        "temperature,production24h,tubing_internal_p,tubing_external_p,annulus_p,"
-        "pump_strokes,comment,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (rid, body.well_id, current_user.id, status, score, summary, flag,
-         body.temperature, body.production24h, body.tubing_internal_p,
-         body.tubing_external_p, body.annulus_p, body.pump_strokes, body.comment, now)
+        "INSERT INTO reports(id,well_id,operator_id,status,ai_score,ai_confidence,ai_generated,"
+        "summary,flag,temperature,production24h,tubing_internal_p,tubing_external_p,annulus_p,"
+        "pump_strokes,comment,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            rid, body.well_id, current_user.id, status, score, confidence, 0,
+            summary, flag,
+            body.temperature, body.production24h, body.tubing_internal_p,
+            body.tubing_external_p, body.annulus_p, body.pump_strokes, body.comment, now,
+        ),
+    )
+    db.execute(
+        "UPDATE wells SET production24h=?, temperature=?, tubing_internal_p=?, "
+        "tubing_external_p=?, annulus_p=?, pump_strokes=?, status=?, updated_at=? WHERE id=?",
+        (
+            body.production24h or 0,
+            body.temperature or 0,
+            body.tubing_internal_p or 0,
+            body.tubing_external_p or 0,
+            body.annulus_p or 0,
+            body.pump_strokes or 0,
+            "warning" if flag else "active",
+            now,
+            body.well_id,
+        ),
     )
     if flag:
-        db.execute(
-            "INSERT INTO notifications(id,user_id,icon,title,body,tone,unread,created_at) VALUES(?,?,?,?,?,?,1,?)",
-            (str(uuid.uuid4()), current_user.id, "alert", f"AI: Аномалия обнаружена", flag, "warning", now)
+        broadcast_notification(
+            db,
+            icon="alert",
+            title=f"AI: аномалия на {well['code']}",
+            body=f"{summary} (оценка {score}/100)",
+            tone="warning",
         )
     db.execute(
         "INSERT INTO audit_logs(id,who,action,target,created_at) VALUES(?,?,?,?,?)",
-        (str(uuid.uuid4()), f"{current_user.name} ({current_user.role})", "Создал отчёт", body.well_id, now)
+        (str(uuid.uuid4()), f"{current_user.name} ({current_user.role})", "Создал отчёт", well["code"], now)
     )
     row = db.execute("SELECT * FROM reports WHERE id=?", (rid,)).fetchone()
     return _row_to_out(row, db)

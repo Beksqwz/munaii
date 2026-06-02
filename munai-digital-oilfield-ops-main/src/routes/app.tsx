@@ -7,6 +7,9 @@ import { useAuthStore } from "@/lib/store";
 import { notificationsApi } from "@/lib/api";
 import { useNotifStore } from "@/lib/store";
 import { isSupabaseConfigured, supabase } from "@/lib/supabase";
+import { NetworkStatusBanner } from "@/components/network-status-banner";
+import { useNetworkStatus } from "@/lib/network-status";
+import { pollIntervalMs } from "@/lib/query-client";
 
 export const Route = createFileRoute("/app")({
   beforeLoad: async ({ location }) => {
@@ -28,6 +31,8 @@ function AppLayout() {
   const { token } = useAuthStore();
   const nav = useNavigate();
   const { setNotifications } = useNotifStore();
+  const { offline, slow } = useNetworkStatus();
+  const notifPollMs = pollIntervalMs(30_000, slow);
 
   // Redirect if not authenticated
   useEffect(() => {
@@ -36,20 +41,19 @@ function AppLayout() {
 
   // Load notifications on mount
   useEffect(() => {
-    if (!token) return;
+    if (!token || offline) return;
     notificationsApi
       .list()
       .then(setNotifications)
       .catch(() => {});
-    // Refresh every 30 seconds
     const interval = setInterval(() => {
       notificationsApi
         .list()
         .then(setNotifications)
         .catch(() => {});
-    }, 30000);
+    }, notifPollMs);
     return () => clearInterval(interval);
-  }, [token, setNotifications]);
+  }, [token, setNotifications, offline, notifPollMs]);
 
   if (!token) return null;
 
@@ -58,6 +62,7 @@ function AppLayout() {
       <AppSidebar />
       <div className="flex-1 flex flex-col min-w-0">
         <TopBar />
+        <NetworkStatusBanner />
         <main className="flex-1 pb-20 md:pb-0">
           <Outlet />
         </main>

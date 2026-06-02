@@ -6,6 +6,7 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { authApi } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
+import { isSupabaseConfigured } from "@/lib/supabase";
 
 export const Route = createFileRoute("/login")({
   head: () => ({ meta: [{ title: "Вход - MUNAI" }] }),
@@ -23,7 +24,7 @@ function LoginPage() {
   const nav = useNavigate();
   const { setAuth } = useAuthStore();
   const [email, setEmail] = useState("operator@munai.kz");
-  const [password, setPassword] = useState("demo1234");
+  const [password, setPassword] = useState("demo");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -55,8 +56,8 @@ function LoginPage() {
 
   const handleDemo = (demoEmail: string) => {
     setEmail(demoEmail);
-    setPassword("demo1234");
-    void signIn(demoEmail, "demo1234");
+    setPassword("demo");
+    void signIn(demoEmail, "demo");
   };
 
   return (
@@ -91,9 +92,14 @@ function LoginPage() {
           <div>
             <h1 className="text-3xl font-bold">Вход в MUNAI</h1>
             <p className="text-sm text-muted-foreground mt-1">
-              Используйте Supabase Auth или быстрый вход по ролям.
+              Вход через Supabase Auth. AI и голос работают через OpenAI на сервере.
             </p>
           </div>
+          {!isSupabaseConfigured() && (
+            <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+              Задайте VITE_SUPABASE_URL и VITE_SUPABASE_ANON_KEY в файле .env (см. SETUP.md).
+            </div>
+          )}
           <div className="space-y-2">
             <Label htmlFor="email">Email</Label>
             <Input

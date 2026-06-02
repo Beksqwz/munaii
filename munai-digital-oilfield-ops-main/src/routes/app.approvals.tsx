@@ -2,11 +2,15 @@ import { createFileRoute } from "@tanstack/react-router";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { Sparkles, Check, X, Loader2 } from "lucide-react";
+import { AiScoreBadge } from "@/components/ai-score-badge";
 import { toast } from "sonner";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { reportsApi } from "@/lib/api";
 import { formatDistanceToNow } from "date-fns";
 import { ru } from "date-fns/locale";
+import { useSession } from "@/lib/session";
+import { useFeatureHelp } from "@/hooks/use-feature-help";
+import { FeatureHelpDialog, FeatureHelpButton } from "@/components/feature-help-dialog";
 
 export const Route = createFileRoute("/app/approvals")({
   head: () => ({ meta: [{ title: "Согласования — MUNAI" }] }),
@@ -15,6 +19,8 @@ export const Route = createFileRoute("/app/approvals")({
 
 function ApprovalsPage() {
   const qc = useQueryClient();
+  const { role } = useSession();
+  const approvalsHelp = useFeatureHelp("approvals.review", role);
 
   const { data: pending = [], isLoading } = useQuery({
     queryKey: ["reports-pending"],
@@ -39,11 +45,20 @@ function ApprovalsPage() {
 
   return (
     <div className="p-4 md:p-8 max-w-5xl mx-auto space-y-5">
-      <div>
-        <h1 className="text-3xl md:text-4xl font-bold">Центр согласований</h1>
-        <p className="text-sm text-muted-foreground mt-1">
-          {isLoading ? "Загрузка…" : `${pending.length} отчётов ожидают вашего решения`}
-        </p>
+      <FeatureHelpDialog
+        featureId="approvals.review"
+        role={role}
+        open={approvalsHelp.open}
+        onOpenChange={approvalsHelp.setOpen}
+      />
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-3xl md:text-4xl font-bold">Центр согласований</h1>
+          <p className="text-sm text-muted-foreground mt-1">
+            {isLoading ? "Загрузка…" : `${pending.length} отчётов ожидают вашего решения`}
+          </p>
+        </div>
+        <FeatureHelpButton featureId="approvals.review" role={role} />
       </div>
 
       {isLoading && (
@@ -88,10 +103,17 @@ function ApprovalsPage() {
                   <div className="mt-2 text-xs text-muted-foreground italic">Комментарий: {r.comment}</div>
                 )}
               </div>
-              <div className="flex flex-col gap-2 w-full md:w-auto">
-                <div className="flex items-center gap-1 text-xs text-muted-foreground justify-end">
-                  <Sparkles className="h-3.5 w-3.5 text-primary" /> AI score: {r.ai_score}/100
-                </div>
+              <div className="flex flex-col gap-3 w-full md:w-auto">
+                <AiScoreBadge
+                  aiScore={r.ai_score}
+                  aiConfidence={r.ai_confidence}
+                  aiGenerated={r.ai_generated}
+                />
+                {r.ai_generated && (
+                  <p className="text-xs text-primary font-medium text-right">
+                    Отчёт сформирован AI — проверьте параметры вручную
+                  </p>
+                )}
                 <div className="flex gap-2">
                   <Button
                     variant="outline"
